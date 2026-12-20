@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(KlangbildStimme VERSION 1.0.0)
+project(KlangbildStimme VERSION 1.1.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,6 +30,7 @@ juce_add_plugin(KlangbildStimme
     PLUGIN_CODE Kbst
     FORMATS ${KB_FORMATS}
     PRODUCT_NAME "Klangbild Stimme"
+    PLUGIN_NAME "KB Stimme"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
