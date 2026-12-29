@@ -14,6 +14,10 @@ Attr withText (std::function<juce::String (float)> f)
 }
 Attr db() { return withText ([] (float v) { return (v > 0 ? "+" : "") + juce::String (v, 1) + " dB"; }); }
 Attr hz() { return withText ([] (float v) { return v >= 1000.0f ? juce::String (v / 1000.0f, 1) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; }); }
+Attr percent() { return withText ([] (float v) { return juce::String (juce::roundToInt (v)) + " %"; }); }
+Attr ms() { return withText ([] (float v) { return juce::String (juce::roundToInt (v)) + " ms"; }); }
+Attr seconds() { return withText ([] (float v) { return juce::String (v, 1) + " s"; }); }
+const char* const ids[] = { "hpf", "dsfreq", "dsamount", "comp", "warmth", "presence", "air", "out", "tube", "listen", "echo", "echotime", "hall", "halltime" };
 Attr s10() { return withText ([] (float v) { return juce::String (v, 1); }); }
 }
 
@@ -30,6 +34,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout StimmeAudioProcessor::create
     l.add (std::make_unique<APF> (juce::ParameterID { "air", 1 }, "Luft", juce::NormalisableRange<float> (-8.0f, 8.0f, 0.1f), 0.0f, db()));
     l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "tube", 1 }, u8 ("R\xc3\xb6hre"), false));
     l.add (std::make_unique<APF> (juce::ParameterID { "out", 1 }, "Ausgang", juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f, db()));
+    l.add (std::make_unique<APF> (juce::ParameterID { "echo", 1 }, "Echo", juce::NormalisableRange<float> (0.0f, 60.0f, 0.1f, 0.7f), 0.0f, percent()));
+    l.add (std::make_unique<APF> (juce::ParameterID { "echotime", 1 }, "Echo Zeit", juce::NormalisableRange<float> (60.0f, 700.0f, 1.0f, 0.6f), 350.0f, ms()));
+    l.add (std::make_unique<APF> (juce::ParameterID { "hall", 1 }, "Hall", juce::NormalisableRange<float> (0.0f, 60.0f, 0.1f, 0.7f), 0.0f, percent()));
+    l.add (std::make_unique<APF> (juce::ParameterID { "halltime", 1 }, u8 ("Hall L\xc3\xa4nge"), juce::NormalisableRange<float> (0.4f, 6.0f, 0.05f, 0.5f), 1.8f, seconds()));
     return l;
 }
 
@@ -70,109 +78,243 @@ StimmeAudioProcessor::StimmeAudioProcessor()
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "KlangbildStimme", createLayout())
 {
+    for (size_t i = 0; i < values.size(); ++i) values[i] = apvts.getRawParameterValue (ids[i]);
+}
+
+stimme::Settings StimmeAudioProcessor::getSettings() const
+{
+    const auto v = [this] (size_t i) { return values[i]->load(); };
+    stimme::Settings s;
+    s.hpf = v (0); s.dsfreq = v (1); s.dsamount = v (2); s.comp = v (3); s.warmth = v (4); s.presence = v (5); s.air = v (6); s.out = v (7);
+    s.tube = v (8) > 0.5f; s.listen = v (9) > 0.5f;
+    s.echo = v (10); s.echoMs = v (11); s.hall = v (12); s.hallSeconds = v (13);
+    return s;
+}
+
+void StimmeAudioProcessor::applySettings (const stimme::Settings& s)
+{
+    const float v[] = { s.hpf, s.dsfreq, s.dsamount, s.comp, s.warmth, s.presence, s.air, s.out, s.tube ? 1.0f : 0.0f, s.listen ? 1.0f : 0.0f, s.echo, s.echoMs, s.hall, s.hallSeconds };
+    for (size_t i = 0; i < values.size(); ++i)
+        if (auto* p = apvts.getParameter (ids[i]))
+        {
+            p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 (v[i])); p->endChangeGesture();
+        }
+}
+
+double StimmeAudioProcessor::getTailLengthSeconds() const
+{
+    const auto s = getSettings();
+    return juce::jmax (s.echo > 0 ? 1.5 : 0.0, s.hall > 0 ? (double) s.hallSeconds : 0.0);
 }
 
 bool StimmeAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto in = layouts.getMainInputChannelSet(), out = layouts.getMainOutputChannelSet();
-    return (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo()) && in == out;
+    const auto mono = juce::AudioChannelSet::mono(), stereo = juce::AudioChannelSet::stereo();
+    return (out == mono || out == stereo) && (in == out || (in == mono && out == stereo));      // Mono → Stereo: für den Hall
 }
 
 void StimmeAudioProcessor::prepareToPlay (double sampleRate, int)
 {
     sr = sampleRate;
-    deEsser.prepare (sr);
-    comp.prepare (sr);
-    for (auto& ch : st) for (auto& s : ch) s.reset();
-    lastFilter.fill (-1.0e9f);
-    for (auto* s : { &smMakeup, &smOut, &smTube }) s->reset (sr, 0.03);
-    smMakeup.setCurrentAndTargetValue (1.0f);
-    smOut.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("out")->load()));
-    smTube.setCurrentAndTargetValue (apvts.getRawParameterValue ("tube")->load());
+    strip.prepare (sr, getSettings());
+    updateLoops();
     vuCoef = (float) (1.0 - std::exp (-1.0 / (0.01 * sr)));
     vuState = 0;
-}
-
-void StimmeAudioProcessor::updateFilters()
-{
-    const std::array<float, 6> now { apvts.getRawParameterValue ("hpf")->load(), apvts.getRawParameterValue ("dsfreq")->load(),
-                                     apvts.getRawParameterValue ("warmth")->load(), apvts.getRawParameterValue ("presence")->load(),
-                                     apvts.getRawParameterValue ("air")->load(), (float) sr };
-    if (now == lastFilter)
-        return;
-    lastFilter = now;
-    c[hp1]      = eq::makeHighPass (sr, now[0], 0.70710678);
-    c[hp2]      = eq::makeHighPass (sr, now[0] * 0.6, 0.55);       // weicher Übergang, zusammen ~12 dB/Okt
-    c[warmth]   = eq::makePeak (sr, 250.0, 0.8, now[2]);
-    c[presence] = eq::makePeak (sr, 4500.0, 0.9, now[3]);
-    c[air]      = eq::makeHighShelf (sr, 12000.0, 0.70710678, now[4]);
-    deEsser.setFrequency (now[1]);
 }
 
 void StimmeAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
-    const int numCh = juce::jmin (getTotalNumInputChannels(), buffer.getNumChannels(), 2);
-    const int n = buffer.getNumSamples();
+    const int n = buffer.getNumSamples(), numCh = juce::jmin (getTotalNumOutputChannels(), buffer.getNumChannels(), 2);
     if (numCh == 0 || n == 0)
         return;
-
-    updateFilters();
-    const float amount = apvts.getRawParameterValue ("comp")->load();
-    const float dsAmount = apvts.getRawParameterValue ("dsamount")->load();
-    const bool listen = apvts.getRawParameterValue ("listen")->load() > 0.5f;
-    comp.setAmount (amount);
-    smMakeup.setTargetValue (juce::Decibels::decibelsToGain (juce::jmax (0.0f, amount - 2.5f) * 0.8f));
-    smOut.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("out")->load()));
-    smTube.setTargetValue (apvts.getRawParameterValue ("tube")->load() > 0.5f ? 1.0f : 0.0f);
-
+    if (numCh > 1 && getTotalNumInputChannels() == 1)
+        buffer.copyFrom (1, 0, buffer, 0, 0, n);
     float* d[2] = { buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : nullptr };
-    float maxComp = 0, maxDs = 0, pk = 0;
+    take.feed (d[0], d[1], n);
+
+    // Vorbild oder eigene Aufnahme in Schleife statt des Eingangs, mit kurzer Blende beim Umschalten
+    const int wanted = monitor.load();
+    const juce::SpinLock::ScopedTryLockType tl (loopLock);
+    const auto playLoop = [&] (const juce::AudioBuffer<float>& b, int& pos)
+    {
+        const int len = tl.isLocked() ? b.getNumSamples() : 0;
+        for (int i = 0; i < n; ++i)
+        {
+            if (len > 0 && pos >= len) pos = 0;
+            for (int ch = 0; ch < numCh; ++ch) d[ch][i] = len > 0 ? b.getSample (juce::jmin (ch, b.getNumChannels() - 1), pos) : 0.0f;
+            ++pos;
+        }
+    };
+    if (monitorNow == hearTake) playLoop (ownLoop, ownPos);
+    strip.process (getSettings(), d[0], d[1], n);
+    if (monitorNow == hearReference) playLoop (refLoop, refPos);
+    if (wanted != monitorNow || monitorFade < 1.0f)
+    {
+        const float step = 1.0f / (0.008f * (float) sr);
+        for (int i = 0; i < n; ++i)
+        {
+            monitorFade = juce::jlimit (0.0f, 1.0f, monitorFade + (wanted != monitorNow ? -step : step));
+            for (int ch = 0; ch < numCh; ++ch) d[ch][i] *= monitorFade;
+        }
+        if (monitorFade <= 0.0f) { monitorNow = wanted; refPos = ownPos = 0; }
+    }
+
+    float pk = 0;
     for (int i = 0; i < n; ++i)
     {
-        float x[2] = { d[0][i], d[1] ? d[1][i] : 0.0f };
-        // 1) Trittschallfilter
-        for (int ch = 0; ch < numCh; ++ch)
-            x[ch] = st[(size_t) ch][hp2].process (c[hp2], st[(size_t) ch][hp1].process (c[hp1], x[ch]));
-        const float mono = numCh > 1 ? 0.5f * (x[0] + x[1]) : x[0];
-
-        // 2) De-Esser (gekoppelt)
-        const float dsGain = deEsser.computeGain (mono, dsAmount);
-        maxDs = juce::jmax (maxDs, deEsser.getReductionDb());
-        for (int ch = 0; ch < numCh; ++ch)
-            x[ch] = deEsser.apply (ch, x[ch], dsGain, listen);
-
-        // 3) Kompressor (nach dem De-Esser, damit Zischlaute ihn nicht auslösen)
-        const float gr = listen ? 0.0f : (float) comp.process (numCh > 1 ? 0.5f * (x[0] + x[1]) : x[0]);
-        maxComp = juce::jmax (maxComp, gr);
-        const float g = juce::Decibels::decibelsToGain (-gr) * (listen ? 1.0f : smMakeup.getNextValue());
-        const float og = smOut.getNextValue(), tube = smTube.getNextValue();
-
-        // 4) Klang und optionale Röhrenwärme
-        for (int ch = 0; ch < numCh; ++ch)
-        {
-            float y = x[ch] * g;
-            if (! listen)
-            {
-                y = st[(size_t) ch][warmth].process (c[warmth], y);
-                y = st[(size_t) ch][presence].process (c[presence], y);
-                y = st[(size_t) ch][air].process (c[air], y);
-                if (tube > 0.001f)
-                {
-                    const float sat = (std::tanh (2.2f * y + 0.1f) - std::tanh (0.1f)) / 2.2f;   // weich, leicht unsymmetrisch
-                    y += tube * (sat * 1.08f - y);
-                }
-            }
-            y *= og;
-            d[ch][i] = y;
-            pk = juce::jmax (pk, std::abs (y));
-            if (ch == 0) vuState += (std::abs (y) - vuState) * vuCoef;
-        }
+        for (int ch = 0; ch < numCh; ++ch) pk = juce::jmax (pk, std::abs (d[ch][i]));
+        vuState += (std::abs (d[0][i]) - vuState) * vuCoef;
     }
-    compGrDb.store (maxComp);
-    deEssGrDb.store (maxDs);
+    compGrDb.store (strip.compGrDb);
+    deEssGrDb.store (strip.deEssGrDb);
     vuOut.store (vuState);
     peakOut.store (juce::jmax (pk, peakOut.load()));
+}
+
+//==============================================================================
+bool StimmeAudioProcessor::openReference (const juce::File& f, juce::String& error)
+{
+    vorbild::Recording r;
+    if (! r.open (f, error)) return false;
+    reference = std::move (r);
+    setReferenceStart (reference.findStart (excerpt));
+    return true;
+}
+
+// Erst wenn das Fenster aufgeht: Beim Öffnen eines Projekts soll niemand auf eine Aufnahme warten
+void StimmeAudioProcessor::restoreReference()
+{
+    const auto path = apvts.state.getProperty ("vorbild").toString();
+    if (! juce::File::isAbsolutePath (path) || juce::File (path) == reference.file) return;
+    vorbild::Recording r; juce::String error;
+    if (! r.open (juce::File (path), error)) return;
+    const double start = apvts.state.getProperty ("vorbildStart", 0.0);
+    reference = std::move (r); result = {}; stage = noReference;
+    setReferenceStart (start);
+}
+
+void StimmeAudioProcessor::setReferenceStart (double seconds)
+{
+    refStart = juce::jlimit (0.0, juce::jmax (0.0, reference.seconds - excerpt), seconds);
+    apvts.state.setProperty ("vorbild", reference.file.getFullPathName(), nullptr);
+    apvts.state.setProperty ("vorbildStart", refStart, nullptr);
+    readReference();
+    if (stage != waiting && stage != recording) stage = refSound.getNumSamples() > 0 ? ready : noReference;
+    if (stage == ready && hasTake()) useTake (own);                  // gleich mit der vorhandenen Aufnahme neu abgleichen
+    ++version;
+}
+
+void StimmeAudioProcessor::readReference()
+{
+    refSound.setSize (2, 0);
+    if (reference.isOpen()) vorbild::Recording::read (reference.file, refStart, juce::jmin (excerpt, reference.seconds), vorbild::rate, refSound);
+    updateLoops();
+}
+
+// Beide Schleifen in der Samplerate des Projekts; das Vorbild so laut wie die eigene Stimme
+void StimmeAudioProcessor::updateLoops()
+{
+    const auto convert = [this] (const float* x, int len)
+    {
+        auto y = irtools::resample (irtools::Buf (x, x + len), vorbild::rate / sr);
+        const size_t f = juce::jmin (y.size() / 2, (size_t) (0.02 * sr));
+        for (size_t i = 0; i < f; ++i) { const float g = (float) i / (float) f; y[i] *= g; y[y.size() - 1 - i] *= g; }
+        return y;
+    };
+    juce::AudioBuffer<float> a, b;
+    if (const int len = refSound.getNumSamples(); len > 0)
+    {
+        const double have = vorbild::loudnessOf (refSound.getReadPointer (0), refSound.getReadPointer (1), len);
+        const double want = result.ok && ! own.empty() ? result.before.lufs : -20.0;
+        const float gain = juce::Decibels::decibelsToGain ((float) juce::jlimit (-24.0, 24.0, want - have));
+        for (int c = 0; c < 2; ++c)
+        {
+            const auto y = convert (refSound.getReadPointer (c), len);
+            if (c == 0) a.setSize (2, (int) y.size());
+            a.copyFrom (c, 0, y.data(), (int) y.size(), gain);
+        }
+    }
+    if (! own.empty())
+    {
+        const auto y = convert (own.data(), (int) own.size());
+        b.setSize (1, (int) y.size()); b.copyFrom (0, 0, y.data(), (int) y.size());
+    }
+    const juce::SpinLock::ScopedLockType sl (loopLock);
+    std::swap (refLoop, a); std::swap (ownLoop, b);
+}
+
+void StimmeAudioProcessor::startTake()
+{
+    if (refSound.getNumSamples() == 0) return;
+    matcher.cancel();
+    setMonitor (live);
+    take.arm (sr);
+    stage = waiting; ++version;
+    startTimerHz (15);
+}
+
+void StimmeAudioProcessor::stopTake()
+{
+    if (stage != waiting && stage != recording) return;
+    take.stop();
+    if (take.get() == vorbild::Take::finished) timerCallback();
+    else { stage = result.ok ? matched : ready; ++version; }
+}
+
+void StimmeAudioProcessor::useTake (std::vector<float> x)
+{
+    if (refSound.getNumSamples() == 0) return;
+    own = std::move (x);
+    if (showBefore) applySettings (before); else if (! result.ok) before = getSettings();      // „Vorher“ bleibt der Stand vor dem ersten Abgleich
+    showBefore = false;
+    before.listen = false;
+    matcher.start (refSound, own, before);
+    stage = matching; ++version;
+    startTimerHz (15);
+}
+
+void StimmeAudioProcessor::timerCallback()
+{
+    if (stage == waiting || stage == recording)
+    {
+        const auto t = take.get();
+        if (t == vorbild::Take::finished)
+        {
+            double rate = sr;
+            auto x = take.take (rate);
+            useTake (irtools::resample (x, rate / vorbild::rate));
+        }
+        else if (const auto now = t == vorbild::Take::recording ? recording : waiting; now != stage) { stage = now; ++version; }
+    }
+    else if (stage == matching)
+    {
+        if (! matcher.done) return;
+        result = matcher.result;
+        stage = result.ok ? matched : failed;
+        if (result.ok) { after = result.settings; showBefore = false; applySettings (after); }
+        updateLoops();
+        ++version;
+        stopTimer();
+    }
+    else stopTimer();
+}
+
+void StimmeAudioProcessor::setShowBefore (bool b)
+{
+    if (! result.ok || b == showBefore) return;
+    (showBefore ? before : after) = getSettings();                   // was inzwischen von Hand verändert wurde, bleibt
+    showBefore = b;
+    applySettings (b ? before : after);
+    ++version;
+}
+
+void StimmeAudioProcessor::setMonitor (int m)
+{
+    if (m == hearReference && refSound.getNumSamples() == 0) m = live;
+    if (m == hearTake && own.empty()) m = live;
+    monitor = m; ++version;
 }
 
 void StimmeAudioProcessor::getStateInformation (juce::MemoryBlock& destData)

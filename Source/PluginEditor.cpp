@@ -17,6 +17,11 @@ StimmeAudioProcessorEditor::StimmeAudioProcessorEditor (StimmeAudioProcessor& p)
     addKnob ("presence", juce::String (juce::CharPointer_UTF8 ("PR\xc3\x84SENZ")), false, juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92" "8|\xe2\x88\x92" "4|0|+4|+8")));
     addKnob ("air",      "LUFT", false, juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92" "8|\xe2\x88\x92" "4|0|+4|+8")));
 
+    addKnob ("echo",     "ECHO (%)", false, "0|6|17|35|60");
+    addKnob ("echotime", "ZEIT (MS)", false, "60|120|260|450|700");
+    addKnob ("hall",     "HALL (%)", false, "0|6|17|35|60");
+    addKnob ("halltime", juce::String (juce::CharPointer_UTF8 ("L\xc3\x84NGE (S)")), false, "0,4|0,8|1,8|3,5|6");
+
     setupSwitch (listenSwitch, "listen", "ZISCHEN", "NORMAL", lampAmber);
     setupSwitch (tubeSwitch, "tube", "AN", "AUS", lampRed);
     dsMeter.setInterceptsMouseClicks (false, false);
@@ -29,6 +34,20 @@ StimmeAudioProcessorEditor::StimmeAudioProcessorEditor (StimmeAudioProcessor& p)
     addAndMakeVisible (presetBox);
 
     addAndMakeVisible (vu);
+
+    // Vorbild
+    setupButton (loadBtn, "VORBILD LADEN", rack::u8 ("Eine Aufnahme w\xc3\xa4hlen (WAV, AIFF, FLAC, am Mac auch MP3 und M4A) oder einfach hereinziehen"), [this] { chooseReference(); });
+    setupButton (singBtn, "JETZT SINGEN", rack::u8 ("Nimmt ein paar Zeilen auf und stellt den Kanalzug danach von selbst ein. Du kannst auch deine fertige Gesangsspur abspielen"),
+                 [this] { if (const auto s = proc.getStage(); s == StimmeAudioProcessor::waiting || s == StimmeAudioProcessor::recording) proc.stopTake(); else proc.startTake(); });
+    setupButton (beforeBtn, "VORHER", rack::u8 ("Wechselt zwischen deiner alten und der neuen Einstellung"), [this] { proc.setShowBefore (! proc.isShowingBefore()); });
+    const char* names[] = { "LIVE", "VORBILD", "MEINE" };
+    const char* tips[] = { "Normaler Betrieb", "Das Vorbild in Schleife, so laut wie deine Stimme", "Deine Aufnahme in Schleife durch den Kanalzug. Damit kannst du in Ruhe an den Reglern drehen" };
+    for (int i = 0; i < 3; ++i) setupButton (monitorBtns[(size_t) i], names[i], tips[i], [this, i] { proc.setMonitor (i); });
+    refView.onOpen = [this] { chooseReference(); };
+    refView.setTooltip (rack::u8 ("In der Wellenform klicken oder ziehen: andere Stelle w\xc3\xa4hlen"));
+    addAndMakeVisible (refView);
+    proc.restoreReference();
+    updateReference();
 
     rack::styleToggle (listenSwitch);
     rack::styleToggle (tubeSwitch);
@@ -80,6 +99,9 @@ void StimmeAudioProcessorEditor::timerCallback()
     vu.update (juce::Decibels::decibelsToGain (-proc.compGrDb.load() - 18.0f) / 1.1107f, 0.0f, dt);
     proc.peakOut.store (0.0f);
 
+    if (proc.version.load() != seen) updateReference();
+    if (const auto s = proc.getStage(); s == StimmeAudioProcessor::recording || s == StimmeAudioProcessor::matching) refView.repaint();
+
     const float ds = proc.deEssGrDb.load();
     const float shown = ds > dsMeter.db ? ds : dsMeter.db * 0.9f;
     if (std::abs (shown - dsMeter.db) > 0.05f) { dsMeter.db = shown; dsMeter.repaint(); }
@@ -89,15 +111,70 @@ void StimmeAudioProcessorEditor::timerCallback()
 }
 
 //==============================================================================
+void StimmeAudioProcessorEditor::setupButton (juce::TextButton& b, const juce::String& text, const juce::String& tip, std::function<void()> f)
+{
+    b.setButtonText (text); b.setTooltip (tip);
+    b.getProperties().set ("noLamp", true);
+    b.setColour (juce::TextButton::buttonOnColourId, gold);
+    b.onClick = std::move (f);
+    addAndMakeVisible (b);
+}
+
+void StimmeAudioProcessorEditor::chooseReference()
+{
+    chooser = std::make_unique<juce::FileChooser> (rack::u8 ("Gesang w\xc3\xa4hlen, der dir gef\xc3\xa4llt"), proc.getReference().file.existsAsFile() ? proc.getReference().file : juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+                                                   vorbild::formats().getWildcardForAllFormats());
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [safe = juce::Component::SafePointer<StimmeAudioProcessorEditor> (this)] (const juce::FileChooser& fc) { if (safe != nullptr && fc.getResult().existsAsFile()) safe->openReference (fc.getResult()); });
+}
+
+void StimmeAudioProcessorEditor::openReference (const juce::File& f)
+{
+    refView.error = {};
+    juce::String error;
+    if (! proc.openReference (f, error)) refView.error = error;
+    updateReference();
+}
+
+bool StimmeAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    for (auto& f : files) if (vorbild::formats().findFormatForFileExtension (juce::File (f).getFileExtension()) != nullptr) return true;
+    return false;
+}
+void StimmeAudioProcessorEditor::filesDropped (const juce::StringArray& files, int, int)
+{
+    for (auto& f : files) if (vorbild::formats().findFormatForFileExtension (juce::File (f).getFileExtension()) != nullptr) { openReference (juce::File (f)); break; }
+}
+
+void StimmeAudioProcessorEditor::updateReference()
+{
+    seen = proc.version.load();
+    const auto s = proc.getStage();
+    const bool busy = s == StimmeAudioProcessor::waiting || s == StimmeAudioProcessor::recording;
+    singBtn.setButtonText (busy ? (s == StimmeAudioProcessor::recording ? "FERTIG" : "ABBRECHEN") : proc.hasTake() ? "NOCH MAL SINGEN" : "JETZT SINGEN");
+    singBtn.setToggleState (busy, juce::dontSendNotification);
+    singBtn.setEnabled (proc.getReference().isOpen() && s != StimmeAudioProcessor::matching);
+    loadBtn.setEnabled (! busy && s != StimmeAudioProcessor::matching);
+    beforeBtn.setEnabled (proc.getResult().ok && s == StimmeAudioProcessor::matched);
+    beforeBtn.setToggleState (proc.isShowingBefore(), juce::dontSendNotification);
+    monitorBtns[1].setEnabled (proc.getReference().isOpen()); monitorBtns[2].setEnabled (proc.hasTake());
+    for (int i = 0; i < 3; ++i) monitorBtns[(size_t) i].setToggleState (proc.getMonitor() == i, juce::dontSendNotification);
+    for (auto* b : { &loadBtn, &singBtn, &beforeBtn, &monitorBtns[1], &monitorBtns[2] }) b->setAlpha (b->isEnabled() ? 1.0f : 0.5f);
+    refView.repaint();
+}
+
+//==============================================================================
 void StimmeAudioProcessorEditor::renderPanel()
 {
     panelImage = rack::renderPanel (rackW, rackH, 23);
     juce::Graphics g (panelImage);
-    const juce::String titles[] = { "KOMPRESSOR", "PEGELREDUKTION", "AUSGANG", "TRITTSCHALL", "DE-ESSER", "KLANG" };
+    const juce::String titles[] = { "KOMPRESSOR", "PEGELREDUKTION", "AUSGANG", "TRITTSCHALL", "DE-ESSER", "KLANG", "ECHO UND HALL", "VORBILD" };
     for (size_t i = 0; i < sections.size(); ++i)
         rack::drawSection (g, sections[i], titles[i], lnf);
     rack::drawBezel (g, vuBezel);
     rack::drawBezel (g, ledBezel, 6.0f);
+    rack::drawBezel (g, viewBezel, 6.0f);
+    rack::drawLabel (g, rack::u8 ("ZU H\xc3\x96REN"), listenLabel.toFloat(), lnf, 11.0f);
     rack::drawLabel (g, "DB", ledBezel.toFloat().withY ((float) ledBezel.getBottom() + 4.0f).withHeight (14.0f), lnf, 10.0f);
     for (auto& k : knobs)
         rack::drawKnobLabel (g, k->slider, k->name, lnf, k->big ? 14.0f : 12.0f);
@@ -116,7 +193,7 @@ void StimmeAudioProcessorEditor::paint (juce::Graphics& g)
 
 void StimmeAudioProcessorEditor::resized()
 {
-    const int top = 30, bottom = rackH - 34;
+    const int top = 30, bottom = rackH - 34 - 208;
     sections[0] = { 72, top, 240, 262 };
     sections[1] = { 324, top, 460, 262 };
     sections[2] = { 796, top, 234, 262 };
@@ -151,6 +228,21 @@ void StimmeAudioProcessorEditor::resized()
         sws[i]->setBounds (colX + 4, y + 18, 150, 40);
     }
     tagArea = { colX - 60, rackH - 28, colW + 60, 16 };
+
+    // dritte Reihe: Echo und Hall, Vorbild
+    const int y3 = bottom + 20, h3 = rackH - 34 - y3;
+    sections[6] = { 72, y3, 440, h3 };
+    sections[7] = { 524, y3, rackW - 72 - 524, h3 };
+    const int ew = sections[6].getWidth() / 4;
+    for (int i = 0; i < 4; ++i)
+        knobs[(size_t) (8 + i)]->slider.setBounds (juce::Rectangle<int> (112, 112).withCentre ({ sections[6].getX() + ew * i + ew / 2, y3 + 28 + 56 }));
+    auto v = sections[7].reduced (14, 16);
+    auto side = v.removeFromRight (190);
+    v.removeFromRight (12);
+    viewBezel = v; refView.setBounds (v.reduced (6));
+    for (auto* b : { &loadBtn, &singBtn, &beforeBtn }) { b->setBounds (side.removeFromTop (32)); side.removeFromTop (5); }
+    listenLabel = side.removeFromTop (14); side.removeFromTop (2);
+    for (int i = 0; i < 3; ++i) monitorBtns[(size_t) i].setBounds (side.getX() + i * 64, side.getY(), 62, 32);
     renderPanel();
 }
 

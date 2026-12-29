@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(KlangbildStimme VERSION 1.1.0)
+project(KlangbildStimme VERSION 1.2.0)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # JUCE: liegt der Ordner "JUCE" neben dieser Datei, wird er benutzt,
@@ -48,6 +48,8 @@ juce_add_binary_data(StimmeAssets SOURCES
 target_sources(KlangbildStimme PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
+    Source/Matcher.cpp
+    Source/RoomEar.cpp
     Source/VintageUI.cpp)
 
 target_include_directories(KlangbildStimme PRIVATE Source)
@@ -62,6 +64,7 @@ target_link_libraries(KlangbildStimme
     PRIVATE
         StimmeAssets
         juce::juce_audio_utils
+        juce::juce_dsp
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
